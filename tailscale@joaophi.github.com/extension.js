@@ -80,34 +80,55 @@ const TailscaleDeviceItem = GObject.registerClass(
       this.add_child(sub);
       sub.text = subtitle;
 
-      this.connect('activate', () => onClick());
+      this.connect('activate', () => onClick?.());
 
-      const clickAction = this._clickAction ?? (() => {
-        const action = new Clutter.ClickAction();
-        this.add_action(action);
-        action.connect('notify::pressed', () => {
-          if (action.pressed)
+      // Click / tap (recognize on *release* so long-press has a chance)
+      const clickGesture = this._clickAction ?? (() => {
+        const g = new Clutter.ClickGesture(); // default: recognize-on-press = false
+
+        this.add_action(g);
+
+        g.connect('notify::pressed', () => {
+          if (g.pressed)
             this.add_style_pseudo_class('active');
           else
             this.remove_style_pseudo_class('active');
         });
-        action.connect('clicked', () => this.activate(Clutter.get_current_event()));
-        return action
+
+        // Normal click activates on release
+        g.connect('recognize', () => this.activate(Clutter.get_current_event()));
+
+        return g;
       })();
-      clickAction.connect('long-press', (_action, _actor, state) => {
-        if (state === Clutter.LongPressState.ACTIVATE) {
-          return onLongClick();
-        }
-        return true;
-      });
-      clickAction.enabled = true;
-    }
 
-    activate(event) {
-      if (this._activatable)
-        this.emit('activate', event);
-    }
+      this._clickAction = clickGesture;
+      clickGesture.enabled = true;
 
+      // Long press (separate gesture)
+      const longPressGesture = this._longPressGesture ?? (() => {
+        const g = new Clutter.LongPressGesture({
+          // make it robust against small pointer jitter (important for air mice)
+          'cancel-threshold': -1,          // disable movement-cancels-press
+          'required-button': 1,            // primary mouse button
+          'long-press-duration-ms': 600,   // tweak if you want faster/slower
+        });
+
+        this.add_action(g);
+
+        g.connect('recognize', () => {
+          // prevent the subsequent "click" after releasing the long press
+          clickGesture.cancel();
+          onLongClick();
+        });
+        return g;
+      })();
+
+      this._longPressGesture = longPressGesture;
+      longPressGesture.enabled = true;
+
+      // Don’t let the click gesture cancel the long-press while it’s trying to recognize
+      clickGesture.can_not_cancel(longPressGesture);
+    }
     vfunc_button_press_event() { }
 
     vfunc_button_release_event() { }
@@ -207,7 +228,11 @@ const TailscaleMenuToggle = GObject.registerClass(
 
             St.Clipboard.get_default().set_text(St.ClipboardType.CLIPBOARD, node.ips[0]);
             St.Clipboard.get_default().set_text(St.ClipboardType.PRIMARY, node.ips[0]);
-            Main.osdWindowManager.show(-1, icon, _("IP address has been copied to the clipboard"));
+
+            const levels = Main.layoutManager.monitors.map(() => null);
+            levels[Main.layoutManager.primaryIndex] = { level: 0, maxLevel: -1 };
+
+            Main.osdWindowManager.show(icon, _("IP address has been copied to the clipboard"), levels);
             return true;
           };
 
