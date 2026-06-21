@@ -25,6 +25,7 @@ import St from "gi://St";
 import { Extension, gettext as _ } from "resource:///org/gnome/shell/extensions/extension.js";
 
 import * as Main from "resource:///org/gnome/shell/ui/main.js";
+import * as MessageTray from "resource:///org/gnome/shell/ui/messageTray.js";
 import * as PopupMenu from "resource:///org/gnome/shell/ui/popupMenu.js";
 import * as QuickSettings from "resource:///org/gnome/shell/ui/quickSettings.js";
 
@@ -32,7 +33,26 @@ import * as QuickSettings from "resource:///org/gnome/shell/ui/quickSettings.js"
 const QuickSettingsMenu = Main.panel.statusArea.quickSettings;
 
 import { Tailscale } from "./tailscale.js";
-import { clearInterval, clearSources, setInterval } from "./timeout.js";
+import { clearSources } from "./timeout.js";
+
+// A single reusable notification source for the transient "IP copied" banners.
+let notifySource = null;
+
+function notifyCopied(gicon, name, ip) {
+  if (!notifySource) {
+    notifySource = new MessageTray.Source({ title: "Tailscale", icon: gicon });
+    notifySource.connect("destroy", () => { notifySource = null; });
+    Main.messageTray.add(notifySource);
+  }
+  const notification = new MessageTray.Notification({
+    source: notifySource,
+    title: _("IP address copied"),
+    body: `${name} (${ip})`,
+    gicon,
+    isTransient: true,
+  });
+  notifySource.addNotification(notification);
+}
 
 const TailscaleIndicator = GObject.registerClass(
   class TailscaleIndicator extends QuickSettings.SystemIndicator {
@@ -57,9 +77,9 @@ const TailscaleIndicator = GObject.registerClass(
 
 const TailscaleDeviceItem = GObject.registerClass(
   class TailscaleDeviceItem extends PopupMenu.PopupBaseMenuItem {
-    _init(icon_name, text, subtitle, onClick, onLongClick) {
+    _init(icon_name, text, subtitle, onClick, onSecondaryClick) {
       super._init({
-        activate: onClick,
+        activate: !!onClick,
       });
 
       const icon = new St.Icon({
@@ -80,39 +100,21 @@ const TailscaleDeviceItem = GObject.registerClass(
       this.add_child(sub);
       sub.text = subtitle;
 
-      this.connect('activate', () => onClick());
+      if (onClick)
+        this.connect('activate', () => onClick());
 
-      const clickAction = this._clickAction ?? (() => {
-        const action = new Clutter.ClickAction();
-        this.add_action(action);
-        action.connect('notify::pressed', () => {
-          if (action.pressed)
-            this.add_style_pseudo_class('active');
-          else
-            this.remove_style_pseudo_class('active');
-        });
-        action.connect('clicked', () => this.activate(Clutter.get_current_event()));
-        return action
-      })();
-      clickAction.connect('long-press', (_action, _actor, state) => {
-        if (state === Clutter.LongPressState.ACTIVATE) {
-          return onLongClick();
+      // Right-click (secondary button) copies the node's IP. Handled via the
+      // button-press-event signal so it coexists with the item's normal
+      // left-click activation. Replaces the old Clutter.ClickAction long-press,
+      // which was removed in GNOME 49 and never worked once ported to gestures.
+      this.connect('button-press-event', (_actor, event) => {
+        if (event.get_button() === Clutter.BUTTON_SECONDARY) {
+          onSecondaryClick();
+          return Clutter.EVENT_STOP;
         }
-        return true;
+        return Clutter.EVENT_PROPAGATE;
       });
-      clickAction.enabled = true;
     }
-
-    activate(event) {
-      if (this._activatable)
-        this.emit('activate', event);
-    }
-
-    vfunc_button_press_event() { }
-
-    vfunc_button_release_event() { }
-
-    vfunc_touch_event(touchEvent) { }
   }
 );
 
@@ -153,11 +155,16 @@ const TailscaleProfileItem = GObject.registerClass(
 
 const PopupScrollableSubMenuMenuItem = GObject.registerClass(
   class PopupScrollableSubMenuMenuItem extends PopupMenu.PopupSubMenuMenuItem {
-    _init(props) {
-      super._init(props);
+    _init(text) {
+      super._init(text);
 
+      // Cap the submenu's scroll view height and force a vertical scrollbar so
+      // long node lists scroll instead of growing past the bottom of the
+      // screen. Capping the scroll view (not box.height, the old approach) is
+      // what actually produces overflow to scroll on GNOME 49/50.
+      this.menu.actor.set_style('max-height: 300px;');
+      this.menu.actor.vscrollbar_policy = St.PolicyType.AUTOMATIC;
       this.menu._needsScrollbar = () => true;
-      this.menu.box.height = 200;
     }
   }
 );
@@ -166,7 +173,6 @@ const TailscaleMenuToggle = GObject.registerClass(
   class TailscaleMenuToggle extends QuickSettings.QuickMenuToggle {
     _init(icon, tailscale) {
       super._init({
-        label: "Tailscale",
         gicon: icon,
         toggleMode: true,
         menuEnabled: true,
@@ -185,7 +191,9 @@ const TailscaleMenuToggle = GObject.registerClass(
       this.menu.setHeader(icon, this.title, tailscale.exit_node_name);
 
       // NODES
-      const mnodes = new PopupScrollableSubMenuMenuItem(_("Nodes"), false, {});
+      // Collapsible submenu whose scroll view is height-capped so long node
+      // lists scroll instead of overflowing the menu.
+      const mnodes = new PopupScrollableSubMenuMenuItem(_("Nodes"));
       const nodes = new PopupMenu.PopupMenuSection();
       const update_nodes = (obj) => {
         nodes.removeAll();
@@ -201,17 +209,17 @@ const TailscaleMenuToggle = GObject.registerClass(
                 : "computer-symbolic"));
           const subtitle = node.exit_node ? _("disable exit node") : (node.exit_node_option ? _("use as exit node") : "");
           const onClick = node.exit_node_option ? () => { tailscale.exit_node = node.exit_node ? "" : node.id; } : null;
-          const onLongClick = () => {
+          const onSecondaryClick = () => {
             if (!node.ips)
               return false;
 
             St.Clipboard.get_default().set_text(St.ClipboardType.CLIPBOARD, node.ips[0]);
             St.Clipboard.get_default().set_text(St.ClipboardType.PRIMARY, node.ips[0]);
-            Main.osdWindowManager.show(-1, icon, _("IP address has been copied to the clipboard"));
+            notifyCopied(icon, node.name, node.ips[0]);
             return true;
           };
 
-          menu.addMenuItem(new TailscaleDeviceItem(device_icon, node.name, subtitle, onClick, onLongClick));
+          menu.addMenuItem(new TailscaleDeviceItem(device_icon, node.name, subtitle, onClick, onSecondaryClick));
         }
         if (mullvad.menu.isEmpty()) {
           mullvad.destroy();
@@ -281,24 +289,8 @@ export default class TailscaleExtension extends Extension {
     this._tailscale = new Tailscale();
     this._indicator = new TailscaleIndicator(icon, this._tailscale);
     this._menu = new TailscaleMenuToggle(icon, this._tailscale);
-    if (QuickSettingsMenu.addExternalIndicator) {
-      this._indicator.quickSettingsItems.push(this._menu);
-      QuickSettingsMenu.addExternalIndicator(this._indicator);
-    } else {
-      const timerHandle = setInterval(() => {
-        if (!QuickSettingsMenu._indicators.get_first_child())
-          return;
-
-        QuickSettingsMenu._indicators.insert_child_at_index(this._indicator, 0);
-        QuickSettingsMenu._addItems([this._menu]);
-        QuickSettingsMenu.menu._grid.set_child_below_sibling(
-          this._menu,
-          QuickSettingsMenu._backgroundApps.quickSettingsItems[0]
-        );
-
-        clearInterval(timerHandle);
-      }, 100);
-    }
+    this._indicator.quickSettingsItems.push(this._menu);
+    QuickSettingsMenu.addExternalIndicator(this._indicator);
   }
 
   disable() {
@@ -312,10 +304,10 @@ export default class TailscaleExtension extends Extension {
 
     this._tailscale.destroy();
     this._tailscale = null;
-  }
-}
 
-function init(meta) {
-  ExtensionUtils.initTranslations(Me.metadata.uuid);
-  return new TailscaleExtension(meta.uuid, Me.path);
+    if (notifySource) {
+      notifySource.destroy();
+      notifySource = null;
+    }
+  }
 }

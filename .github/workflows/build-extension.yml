@@ -10,7 +10,7 @@ jobs:
   build:
     runs-on: ubuntu-22.04
     steps:
-    - uses: actions/checkout@v3
+    - uses: actions/checkout@v7
 
     - uses: awalsh128/cache-apt-pkgs-action@latest
       with:
@@ -21,7 +21,7 @@ jobs:
       run: |
         make build
 
-    - uses: actions/upload-artifact@v4
+    - uses: actions/upload-artifact@v7
       with:
         name: tailscale@joaophi.github.com.zip
         path: tailscale@joaophi.github.com.zip
